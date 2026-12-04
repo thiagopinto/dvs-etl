@@ -29,6 +29,10 @@ def process_source(file_path, prefix_or_label):
                 Database.upsert_dataframe(df, "dengue_completo", pk_columns=["ID_AGRAVO", "NU_NOTIFIC", "NU_ANO"])
             elif source.get_name() == "Notificações de Chikungunya (SINAN)":
                 Database.upsert_dataframe(df, "chik_completo", pk_columns=["ID_AGRAVO", "NU_NOTIFIC", "NU_ANO"])
+            elif source.get_name() == "Notificações de NINDINET (SINAN)":
+                Database.upsert_dataframe(df, "nindinet_completo", pk_columns=["ID_AGRAVO", "NU_NOTIFIC", "NU_ANO"])
+            elif source.get_name() == "Casos Hospitalizados de SRAG (SIVEP-Gripe)":
+                Database.upsert_dataframe(df, "srag_completo", pk_columns=["NU_NOTIFIC"])
 
     except ValueError:
         # Se não achou fonte específica na Factory, cai aqui (modo manual genérico)
@@ -53,7 +57,7 @@ def run_auto_mode():
     scanner = FileScanner(Config.DATA_INPUT_DIR)
     
     # Mapeamento Prefixo -> Rótulo (apenas para log se não achar)
-    targets = ['DENGON', 'CHIKON']
+    targets_with_scanner = ['DENGON', 'CHIKON', 'NINDIN', 'SRAGHOSPITALIZADO']
     
     print(f"Iniciando varredura em: {Config.DATA_INPUT_DIR}")
 
@@ -61,18 +65,24 @@ def run_auto_mode():
     if not os.listdir(Config.DATA_INPUT_DIR):
         print(f"\nAviso: O diretório de entrada '{Config.DATA_INPUT_DIR}' está vazio.")
         print("Por favor, coloque os arquivos .dbf ou .csv a serem processados aqui.")
-        return # Sai da função se o diretório estiver vazio
+        # Não retorna aqui para que o ETL do ESUSNOTIF ainda possa ser executado
     
     found_any = False
-    for prefix in targets:
+    for prefix in targets_with_scanner:
         latest_file = scanner.get_latest_file(prefix)
         
         if latest_file:
-            # Passa o prefixo para a Factory decidir qual classe usar
             process_source(latest_file, prefix)
             found_any = True
         else:
             print(f"\nAviso: Nenhum arquivo encontrado para prefixo '{prefix}'")
+            
+    # Handle ESUSNOTIF separately
+    from src.core.sources.esus_notifica_completo_source import EsusNotificaCompletoSource
+    esus_source = EsusNotificaCompletoSource()
+    print(f"\n--- Processando {esus_source.get_name()} ---")
+    esus_source.read(None) # Pass None as file_path, ETL finds its own latest file
+    found_any = True # Assume ESUSNOTIF processing attempts to run
 
     if not found_any:
         print("\nNenhum arquivo válido encontrado.")

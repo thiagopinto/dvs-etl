@@ -95,21 +95,57 @@ class Database:
             print(f" -> 2/5 Carregando Staging ({len(df)} registros)...")
             Database.load_dataframe(df, staging_table, if_exists='replace', chunksize=chunksize)
 
-            with engine.begin() as conn:
-                # 3. Garantir que Tabela Destino exista
-                print(" -> 3/5 Verificando/Criando tabela destino...")
+            # 3. Garantir que Tabela Destino exista e tenha PK
+            # Fazemos isso fora da transação principal do MERGE para evitar abortos em cascata
+            print(" -> 3/5 Verificando/Criando tabela destino...")
+            with engine.connect() as conn:
                 conn.execute(text(f"CREATE TABLE IF NOT EXISTS {table_name} (LIKE {staging_table} INCLUDING ALL)"))
+                conn.commit()
                 
                 # 3.1 Garantir Primary Key
                 pk_str = ", ".join([f'"{c}"' for c in pk_columns])
                 try:
-                    conn.execute(text(f"ALTER TABLE {table_name} ADD PRIMARY KEY ({pk_str})"))
-                    print(f" -> PK ({pk_str}) adicionada.")
-                except:
-                    pass 
+                    # Verifica se já existe PK
+                    pk_check = conn.execute(text(f"""
+                        SELECT 1 FROM pg_index i
+                        JOIN pg_class c ON c.oid = i.indrelid
+                        WHERE c.relname = '{table_name}' AND i.indisprimary
+                    """)).fetchone()
+                    
+                    if not pk_check:
+                        print(f" -> Adicionando PK ({pk_str}) em '{table_name}'...")
+                        try:
+                            conn.execute(text(f"ALTER TABLE {table_name} ADD PRIMARY KEY ({pk_str})"))
+                            conn.commit()
+                        except Exception as e:
+                            if "UniqueViolation" in str(e) or "duplicada" in str(e).lower():
+                                print(f" -> Duplicatas detectadas em '{table_name}'. Tentando deduplicar...")
+                                conn.rollback() # Limpa erro da transação anterior
+                                
+                                # Lógica de deduplicação (mantém o ctid mais alto/recente)
+                                pk_where = " AND ".join([f't1."{c}" = t2."{c}"' for c in pk_columns])
+                                dedup_sql = f"""
+                                    DELETE FROM {table_name} t1
+                                    USING {table_name} t2
+                                    WHERE t1.ctid < t2.ctid AND {pk_where}
+                                """
+                                conn.execute(text(dedup_sql))
+                                conn.commit()
+                                
+                                # Tenta adicionar PK novamente
+                                print(f" -> Tentando adicionar PK novamente em '{table_name}'...")
+                                conn.execute(text(f"ALTER TABLE {table_name} ADD PRIMARY KEY ({pk_str})"))
+                                conn.commit()
+                            else:
+                                raise e
+                    else:
+                        print(f" -> PK já existente em '{table_name}'.")
+                except Exception as pk_err:
+                    print(f" -> Aviso ao garantir PK: {pk_err}")
 
-                # 4. Executar o MERGE (UPSERT)
-                print(" -> 4/5 Executando Merge (INSERT ... ON CONFLICT)...")
+            # 4. Executar o MERGE (UPSERT)
+            print(" -> 4/5 Executando Merge (INSERT ... ON CONFLICT)...")
+            with engine.begin() as conn:
                 cols_str = ", ".join([f'"{c}"' for c in df.columns])
                 update_cols = [c for c in df.columns if c not in pk_columns]
                 set_clause = ", ".join([f'"{c}" = EXCLUDED."{c}"' for c in update_cols])
